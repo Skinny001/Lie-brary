@@ -1,0 +1,27 @@
+{
+  "name": "liebrary-video",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "studio": "remotion studio",
+    "audio": "tsx scripts/generate-audio.ts",
+    "voice": "tsx scripts/generate-voice.ts",
+    "srt": "tsx scripts/generate-srt.ts",
+    "still": "remotion still",
+    "render:16x9": "remotion render Liebrary16x9 out/liebrary-16x9.mp4 --codec=h264 --crf=16",
+    "render:9x16": "remotion render Liebrary9x16 out/liebrary-9x16.mp4 --codec=h264 --crf=16"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "remotion": "^4.0.0"
+  },
+  "devDependencies": {
+    "@remotion/cli": "^4.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.0"
+  }
+}

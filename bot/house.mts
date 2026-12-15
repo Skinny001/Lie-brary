@@ -24,28 +24,24 @@ const { BAG, BOTS, GAS, MAX_WORD, MIN_WORD, Status, TURN_TIMEOUT, bagCount } = a
 const abi = (await import("../web/src/abi.json", { with: { type: "json" } })).default;
 
 const RPC = process.env.VITE_RPC_URL ?? "https://ethereum-sepolia-rpc.publicnode.com";
-const CONTRACT = process.env.VITE_CONTRACT!;
+const CONTRACT = process.env.VITE_CONTRACT ?? "";
 const FROM = Number(process.env.VITE_DEPLOY_BLOCK ?? 0);
-if (!CONTRACT || !process.env.MNEMONIC) throw new Error("Need VITE_CONTRACT and MNEMONIC");
+const isConfigured = () => Boolean(CONTRACT && process.env.MNEMONIC);
 
 const provider = new ethers.JsonRpcProvider(RPC, 11155111, { staticNetwork: true });
-const reader = new ethers.Contract(CONTRACT, abi, provider);
+const reader = CONTRACT ? new ethers.Contract(CONTRACT, abi, provider) : null;
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const WORDS = readFileSync(`${HERE}/../web/public/common.txt`, "utf8").split("\n").filter(Boolean);
 
 type Me = { name: string; wallet: ethers.HDNodeWallet; game: ethers.Contract; bluff: number; doubt: number; session?: { pk: string; pub: string; sig: string; start: number } };
-const house: Me[] = BOTS.map((b, i) => {
-  const wallet = ethers.HDNodeWallet.fromPhrase(process.env.MNEMONIC!, undefined, `m/44'/60'/0'/0/${i}`).connect(provider);
-  if (wallet.address.toLowerCase() !== b.address.toLowerCase()) throw new Error(`bot ${i} address mismatch`);
-  return { name: b.name, wallet, game: new ethers.Contract(CONTRACT, abi, wallet), bluff: b.bluff, doubt: b.doubt };
-});
+let house: Me[] = [];
 const botBy = (a: string) => house.find((h) => h.wallet.address.toLowerCase() === a.toLowerCase());
 
 let fhe: FhevmInstance;
 
 async function myTiles(me: Me, id: number, seat: number, n: number): Promise<string[]> {
-  const hs: string[] = ((await reader.tileHandles(id, seat)) as string[]).map(String).slice(0, n);
+  const hs: string[] = ((await reader!.tileHandles(id, seat)) as string[]).map(String).slice(0, n);
   const now = Math.floor(Date.now() / 1000);
   if (!me.session || me.session.start + 86400 < now + 300) {
     const kp = fhe.generateKeypair();
@@ -131,19 +127,19 @@ async function logs(filter: ethers.DeferredTopicFilter, from: number) {
   const out: ethers.EventLog[] = [];
   for (let f = from; f <= latest; f += 45_000) {
     const to = f + 44_999 >= latest ? "latest" : f + 44_999;
-    out.push(...((await reader.queryFilter(filter, f, to)) as ethers.EventLog[]));
+    out.push(...((await reader!.queryFilter(filter, f, to)) as ethers.EventLog[]));
   }
   return { out, latest };
 }
 
 async function scan() {
-  const { out, latest } = await logs(reader.filters.TableCreated(), scanned + 1);
+  const { out, latest } = await logs(reader!.filters.TableCreated(), scanned + 1);
   for (const e of out) tables.add(Number(e.args.id));
   scanned = latest - 5;
 }
 
 async function act(id: number) {
-  const t = await reader.getTable(id);
+  const t = await reader!.getTable(id);
   const status = Number(t.status);
   const players: string[] = [...t.players];
   if (status === Status.Done) {
@@ -157,7 +153,7 @@ async function act(id: number) {
     for (const me of house) {
       if (players.length >= Number(t.seats)) break;
       if (players.some((p) => p.toLowerCase() === me.wallet.address.toLowerCase())) continue;
-      if (!(await reader.invited(id, me.wallet.address))) continue;
+      if (!(await reader!.invited(id, me.wallet.address))) continue;
       log(`#${id} ${me.name} sits down`);
       await (await me.game.joinTable(id, { gasLimit: GAS.join })).wait();
       return; // one at a time; state changed
@@ -178,9 +174,9 @@ async function act(id: number) {
   if (status === Status.Revealing) {
     const k = `resolve:${t.round}`;
     if (did.get(`${id}:help`) === k) return;
-    const h = String(await reader.truthHandle(id));
+    const h = String(await reader!.truthHandle(id));
     const r = await fhe.publicDecrypt([h]);
-    if (Number((await reader.getTable(id)).status) !== Status.Revealing) return;
+    if (Number((await reader!.getTable(id)).status) !== Status.Revealing) return;
     await (await helper.game.resolve(id, r.abiEncodedClearValues, r.decryptionProof, { gasLimit: GAS.resolve })).wait();
     did.set(`${id}:help`, k);
     log(`#${id} verdict: ${t.claim} is ${r.clearValues[h as `0x${string}`] ? "TRUE" : "a LIE"}`);
@@ -205,7 +201,7 @@ async function act(id: number) {
   await sleep(1000 + Math.random() * 1500); // a short think, so it feels like a person (the chain adds ~12s anyway)
   const d = decide(me, t.claim, mine, total);
   // re-read: someone (or a timeout) may have moved while we were thinking
-  const again = await reader.getTable(id);
+  const again = await reader!.getTable(id);
   if (Number(again.status) !== Status.Bidding || Number(again.turn) !== turn || again.claim !== t.claim) return;
   // mark only after the move lands: a send lost to a network blip is retried next loop
   if ("liar" in d) {
@@ -218,30 +214,57 @@ async function act(id: number) {
   did.set(`${id}:${me.name}`, key);
 }
 
-async function main() {
-  fhe = await createInstance({ ...SepoliaConfig, network: RPC });
-  log(`house is open on ${CONTRACT}: ${house.map((h) => `${h.name} ${h.wallet.address}`).join(", ")}`);
-  for (const me of house) {
-    try {
-      const p = await reader.players(me.wallet.address);
-      if (p.name !== me.name) {
-        await (await me.game.register(me.name, ethers.ZeroAddress)).wait();
-        log(`registered ${me.name}`);
-      }
-    } catch (e) {
-      log(`register ${me.name} failed:`, (e as Error).message?.slice(0, 160));
-    }
-  }
-  for (;;) {
-    try {
-      await scan();
-      for (const id of [...tables]) {
+let readyPromise: Promise<void> | null = null;
+
+async function ensureReady() {
+  if (!isConfigured()) throw new Error("Need VITE_CONTRACT and MNEMONIC");
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      house = BOTS.map((b, i) => {
+        const wallet = ethers.HDNodeWallet.fromPhrase(process.env.MNEMONIC!, undefined, `m/44'/60'/0'/0/${i}`).connect(provider);
+        if (wallet.address.toLowerCase() !== b.address.toLowerCase()) throw new Error(`bot ${i} address mismatch`);
+        return { name: b.name, wallet, game: new ethers.Contract(CONTRACT, abi, wallet), bluff: b.bluff, doubt: b.doubt };
+      });
+      fhe = await createInstance({ ...SepoliaConfig, network: RPC });
+      log(`house is open on ${CONTRACT}: ${house.map((h) => `${h.name} ${h.wallet.address}`).join(", ")}`);
+      for (const me of house) {
         try {
-          await act(id);
+          const p = await reader!.players(me.wallet.address);
+          if (p.name !== me.name) {
+            await (await me.game.register(me.name, ethers.ZeroAddress)).wait();
+            log(`registered ${me.name}`);
+          }
         } catch (e) {
-          log(`#${id} error:`, (e as Error).message?.slice(0, 200));
+          log(`register ${me.name} failed:`, (e as Error).message?.slice(0, 160));
         }
       }
+    })();
+    readyPromise.catch(() => {
+      readyPromise = null;
+    });
+  }
+  await readyPromise;
+}
+
+/** Run one scan + act pass across active tables (safe for serverless cron/tick calls). */
+export async function tick(): Promise<{ tables: number }> {
+  await ensureReady();
+  await scan();
+  for (const id of [...tables]) {
+    try {
+      await act(id);
+    } catch (e) {
+      log(`#${id} error:`, (e as Error).message?.slice(0, 200));
+    }
+  }
+  return { tables: tables.size };
+}
+
+async function main() {
+  await ensureReady();
+  for (;;) {
+    try {
+      await tick();
     } catch (e) {
       log("loop error:", (e as Error).message?.slice(0, 200));
     }
@@ -249,4 +272,6 @@ async function main() {
   }
 }
 
-main();
+if (!process.env.VERCEL) {
+  main();
+}

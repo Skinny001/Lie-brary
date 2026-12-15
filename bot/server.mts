@@ -1,8 +1,11 @@
 /**
- * One always-on service: serves the built web app (web/dist) and runs the house players (house.mts).
- * Hosting both together means any visitor wakes it, and an open game keeps it awake (it pings /health).
+ * Bot service entrypoint:
+ * - On Vercel (`process.env.VERCEL`), exports an HTTP handler for `/health` and `/api/bot/tick` (without
+ *   spawning an infinite background loop or serving `web/dist`).
+ * - Standalone (`npm start` on Render or locally), serves the built web app (`web/dist`), exposes `/health`,
+ *   and starts the continuous house-bot polling loop (`house.mts`).
  */
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 
@@ -20,20 +23,44 @@ const TYPES: Record<string, string> = {
 };
 const started = Date.now();
 
-createServer(async (req, res) => {
+export default async function handler(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", "http://x");
-  if (url.pathname === "/health") {
+  if (url.pathname === "/health" || url.pathname === "/api/bot/health") {
     res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
-    return res.end(JSON.stringify({ ok: true, up: Math.round((Date.now() - started) / 1000) }));
+    res.end(JSON.stringify({ ok: true, up: Math.round((Date.now() - started) / 1000) }));
+    return;
   }
-  let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, "");
+
+  if (url.pathname === "/api/bot/tick") {
+    try {
+      const { tick } = await import("./house.mts");
+      const result = await tick();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, ...result }));
+    } catch (e) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: (e as Error).message }));
+    }
+    return;
+  }
+
+  // On Vercel, `web` serves the frontend; `bot` only handles its own API/health routes.
+  if (process.env.VERCEL) {
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+    return;
+  }
+
+  const path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, "");
   let file = join(ROOT, path);
-  if (!file.startsWith(ROOT)) return res.writeHead(403).end();
+  if (!file.startsWith(ROOT)) {
+    res.writeHead(403).end();
+    return;
+  }
   try {
     if ((await stat(file)).isDirectory()) file = join(file, "index.html");
   } catch {
     file = join(ROOT, "index.html"); // single-page app
-    path = "/index.html";
   }
   try {
     const body = await readFile(file);
@@ -46,6 +73,10 @@ createServer(async (req, res) => {
   } catch {
     res.writeHead(404).end("not found");
   }
-}).listen(Number(process.env.PORT ?? 8080), () => console.log(`serving ${ROOT} on :${process.env.PORT ?? 8080}`));
+}
 
-await import("./house.mts");
+if (!process.env.VERCEL) {
+  const port = Number(process.env.PORT ?? 8080);
+  createServer(handler).listen(port, () => console.log(`serving ${ROOT} on :${port}`));
+  await import("./house.mts");
+}
